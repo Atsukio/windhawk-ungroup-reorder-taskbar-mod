@@ -2,7 +2,7 @@
 // @id              taskbar-ungroup-reorder
 // @name            Ungroup & reorder taskbar windows
 // @description     A separate, freely re-arrangeable taskbar button for every window (e.g. several Brave windows)
-// @version         1.0.0
+// @version         1.1.0
 // @author          Atsukio
 // @include         explorer.exe
 // @architecture    x86-64
@@ -10,7 +10,7 @@
 // @license         GPL-3.0
 // ==/WindhawkMod==
 
-// Trimmed fork of "Disable grouping on the taskbar" (taskbar-grouping) v1.3.11
+// Trimmed fork of "Disable grouping on the taskbar" (taskbar-grouping) v1.3.12
 // by m417z (https://github.com/ramensoftware/windhawk-mods), published under
 // The GNU General Public License v3.0. Removed: custom groups, inverse grouping
 // mode, window-icon options and ExplorerPatcher / old-taskbar support.
@@ -150,6 +150,8 @@ bool g_disableGetLauncherName;
 std::atomic<DWORD> g_compareStringOrdinalHookThreadId;
 bool g_compareStringOrdinalIgnoreSuffix;
 bool g_compareStringOrdinalAnySuffixEqual;
+// App IDs that g_compareStringOrdinalAnySuffixEqual doesn't apply to.
+const std::unordered_set<std::wstring>* g_compareStringOrdinalAnySuffixExcluded;
 std::atomic<DWORD> g_doingPinnedItemSwapThreadId;
 void* g_doingPinnedItemSwapFromTaskGroup;
 void* g_doingPinnedItemSwapToTaskGroup;
@@ -422,13 +424,16 @@ LRESULT WINAPI CTaskBand_v_WndProc_Hook(void* pThis,
     if (Msg == 0x44A) {
         Wh_Log(L">");
 
+        DWORD prevThreadId = g_compareStringOrdinalHookThreadId;
+        bool prevIgnoreSuffix = g_compareStringOrdinalIgnoreSuffix;
+
         g_compareStringOrdinalHookThreadId = GetCurrentThreadId();
         g_compareStringOrdinalIgnoreSuffix = true;
 
         ret = CTaskBand_v_WndProc_Original(pThis, hWnd, Msg, wParam, lParam);
 
-        g_compareStringOrdinalHookThreadId = 0;
-        g_compareStringOrdinalIgnoreSuffix = false;
+        g_compareStringOrdinalHookThreadId = prevThreadId;
+        g_compareStringOrdinalIgnoreSuffix = prevIgnoreSuffix;
     } else {
         ret = CTaskBand_v_WndProc_Original(pThis, hWnd, Msg, wParam, lParam);
     }
@@ -544,11 +549,19 @@ winrt::com_ptr<IUnknown> GetTaskGroupWithoutSuffix(
         return nullptr;
     }
 
+    // Match the unsuffixed app ID exactly, even inside an enclosing scope that
+    // set the CompareStringOrdinal flags.
+    DWORD prevThreadId = g_compareStringOrdinalHookThreadId;
+    g_compareStringOrdinalHookThreadId = 0;
+
     winrt::com_ptr<IUnknown> taskGroupMatched;
     winrt::com_ptr<IUnknown> taskItemMatched;
     HRESULT hr = CTaskBand__MatchWindow_Original(
         taskBand, nullptr, nullptr, appIdOriginal, 1,
         taskGroupMatched.put_void(), taskItemMatched.put_void());
+
+    g_compareStringOrdinalHookThreadId = prevThreadId;
+
     if (FAILED(hr)) {
         return nullptr;
     }
@@ -558,6 +571,68 @@ winrt::com_ptr<IUnknown> GetTaskGroupWithoutSuffix(
     }
 
     return taskGroupMatched;
+}
+
+// Returns a task group with the given app ID and any suffix, skipping task
+// groups whose app ID is in the excluded set.
+winrt::com_ptr<IUnknown> FindSuffixedTaskGroup(
+    PVOID taskBand,
+    PCWSTR appId,
+    const std::unordered_set<std::wstring>* excludedAppIds = nullptr) {
+    WCHAR appIdWithSuffix[MAX_PATH];
+    wcscpy_s(appIdWithSuffix, appId);
+    if (!AddAppIdSuffix(appIdWithSuffix, L'_', 0)) {
+        return nullptr;
+    }
+
+    // The flags may already be set by an enclosing scope, e.g. if
+    // _UpdateItemIcon runs during the 0x44A handling of CTaskBand_v_WndProc.
+    DWORD prevThreadId = g_compareStringOrdinalHookThreadId;
+    bool prevAnySuffixEqual = g_compareStringOrdinalAnySuffixEqual;
+    auto* prevAnySuffixExcluded = g_compareStringOrdinalAnySuffixExcluded;
+
+    g_compareStringOrdinalHookThreadId = GetCurrentThreadId();
+    g_compareStringOrdinalAnySuffixEqual = true;
+    g_compareStringOrdinalAnySuffixExcluded = excludedAppIds;
+
+    winrt::com_ptr<IUnknown> taskGroupMatched;
+    winrt::com_ptr<IUnknown> taskItemMatched;
+    HRESULT hr = CTaskBand__MatchWindow_Original(
+        taskBand, nullptr, nullptr, appIdWithSuffix, 1,
+        taskGroupMatched.put_void(), taskItemMatched.put_void());
+
+    g_compareStringOrdinalHookThreadId = prevThreadId;
+    g_compareStringOrdinalAnySuffixEqual = prevAnySuffixEqual;
+    g_compareStringOrdinalAnySuffixExcluded = prevAnySuffixExcluded;
+
+    if (FAILED(hr)) {
+        return nullptr;
+    }
+
+    return taskGroupMatched;
+}
+
+// Calls the callback for each task group with the given app ID and a suffix.
+void ForEachSuffixedTaskGroup(PVOID taskBand,
+                              PCWSTR appId,
+                              const std::function<void(PVOID)>& callback) {
+    std::unordered_set<std::wstring> matchedAppIds;
+
+    while (true) {
+        winrt::com_ptr<IUnknown> taskGroupMatched =
+            FindSuffixedTaskGroup(taskBand, appId, &matchedAppIds);
+        if (!taskGroupMatched) {
+            break;
+        }
+
+        PCWSTR matchedAppId =
+            CTaskGroup_GetAppID_Original(taskGroupMatched.get());
+        if (!matchedAppId || !matchedAppIds.insert(matchedAppId).second) {
+            break;
+        }
+
+        callback(taskGroupMatched.get());
+    }
 }
 
 using CTaskGroup_IsImmersiveGroup_t = bool(WINAPI*)(PVOID pThis);
@@ -589,6 +664,16 @@ const ITEMIDLIST* WINAPI CTaskGroup_GetShortcutIDList_Hook(PVOID pThis) {
     // apps. Actually I think that might be a Windows bug.
     if (g_inTaskBandLaunch) {
         return CTaskGroup_GetApplicationIDList_Original(pThis);
+    }
+
+    // The shortcut icon can differ from the executable icon.
+    if (g_inUpdateItemIcon) {
+        winrt::com_ptr<IUnknown> taskGroupWithoutSuffix =
+            GetTaskGroupWithoutSuffix(pThis);
+        if (taskGroupWithoutSuffix) {
+            return CTaskGroup_GetShortcutIDList_Original(
+                taskGroupWithoutSuffix.get());
+        }
     }
 
     if (g_inTaskBtnGroupGetIcon && CTaskGroup_GetNumItems_Original(pThis) > 0) {
@@ -643,6 +728,19 @@ void WINAPI CTaskBand__UpdateItemIcon_Hook(PVOID pThis,
     CTaskBand__UpdateItemIcon_Original(pThis, taskGroup, taskItem,
                                        iconVariants);
     g_inUpdateItemIcon = false;
+
+    // Suffixed groups get their icon from the shortcut of this group, which
+    // might have changed, e.g. if the app changed the shortcut icon.
+    if (!taskItem) {
+        PCWSTR appId = CTaskGroup_GetAppID_Original(taskGroup);
+        if (appId && !FindAppIdSuffix(appId)) {
+            ForEachSuffixedTaskGroup(
+                pThis, appId, [=](PVOID suffixedTaskGroup) {
+                    CTaskBand__UpdateItemIcon_Hook(pThis, suffixedTaskGroup,
+                                                   nullptr, iconVariants);
+                });
+        }
+    }
 }
 
 using CTaskBand_Launch_t = HRESULT(WINAPI*)(PVOID pThis,
@@ -724,11 +822,11 @@ HRESULT WINAPI CTaskListWnd_ShowJumpView_Hook(PVOID pThis,
 
 using CTaskBtnGroup_GetIcon_t = HRESULT(WINAPI*)(PVOID pThis,
                                                  PVOID taskItem,
-                                                 HICON** icon);
+                                                 HICON* icon);
 CTaskBtnGroup_GetIcon_t CTaskBtnGroup_GetIcon_Original;
 HRESULT WINAPI CTaskBtnGroup_GetIcon_Hook(PVOID pThis,
                                           PVOID taskItem,
-                                          HICON** icon) {
+                                          HICON* icon) {
     Wh_Log(L">");
 
     g_inTaskBtnGroupGetIcon = true;
@@ -954,6 +1052,9 @@ int WINAPI DPA_InsertPtr_Hook(HDPA hdpa, int i, void* p) {
             }
         }
 
+        DWORD prevThreadId = g_compareStringOrdinalHookThreadId;
+        bool prevIgnoreSuffix = g_compareStringOrdinalIgnoreSuffix;
+
         g_compareStringOrdinalHookThreadId = GetCurrentThreadId();
         g_compareStringOrdinalIgnoreSuffix = true;
 
@@ -966,8 +1067,8 @@ int WINAPI DPA_InsertPtr_Hook(HDPA hdpa, int i, void* p) {
             lastMatchIndex = i;
         }
 
-        g_compareStringOrdinalHookThreadId = 0;
-        g_compareStringOrdinalIgnoreSuffix = false;
+        g_compareStringOrdinalHookThreadId = prevThreadId;
+        g_compareStringOrdinalIgnoreSuffix = prevIgnoreSuffix;
     }
 
     if (lastMatchIndex != DA_LAST) {
@@ -1081,25 +1182,9 @@ void HandleUnsuffixedInstanceOnTaskDestroyed(PVOID taskList_TaskListUI,
         return;
     }
 
-    WCHAR appIdWithSuffix[MAX_PATH];
-    wcscpy_s(appIdWithSuffix, appId);
-    if (!AddAppIdSuffix(appIdWithSuffix, L'_', 0)) {
-        return;
-    }
-
-    g_compareStringOrdinalHookThreadId = GetCurrentThreadId();
-    g_compareStringOrdinalAnySuffixEqual = true;
-
-    winrt::com_ptr<IUnknown> taskGroupMatched;
-    winrt::com_ptr<IUnknown> taskItemMatched;
-    HRESULT hr = CTaskBand__MatchWindow_Original(
-        taskBand, nullptr, nullptr, appIdWithSuffix, 1,
-        taskGroupMatched.put_void(), taskItemMatched.put_void());
-
-    g_compareStringOrdinalHookThreadId = 0;
-    g_compareStringOrdinalAnySuffixEqual = false;
-
-    if (FAILED(hr) || !taskGroupMatched) {
+    winrt::com_ptr<IUnknown> taskGroupMatched =
+        FindSuffixedTaskGroup(taskBand, appId);
+    if (!taskGroupMatched) {
         return;
     }
 
@@ -1320,8 +1405,14 @@ int WINAPI CompareStringOrdinal_Hook(LPCWCH lpString1,
         PCWSTR suffix1 = FindAppIdSuffix(lpString1);
         PCWSTR suffix2 = FindAppIdSuffix(lpString2);
 
+        auto isExcluded = [](PCWSTR str) {
+            auto* excluded = g_compareStringOrdinalAnySuffixExcluded;
+            return excluded && excluded->contains(str);
+        };
+
         if (g_compareStringOrdinalAnySuffixEqual) {
-            if (suffix1 && suffix2) {
+            if (suffix1 && suffix2 && !isExcluded(lpString1) &&
+                !isExcluded(lpString2)) {
                 cchCount1 = suffix1 - lpString1;
                 cchCount2 = suffix2 - lpString2;
             }
@@ -1577,6 +1668,9 @@ bool HookTaskbarSymbols() {
             },
             {
                 {
+                    LR"(protected: void __cdecl CTaskBand::_UpdateItemIcon(struct ITaskGroup *,struct ITaskItem *,class std::vector<struct TaskbarIcon::IconMetrics,class std::allocator<struct TaskbarIcon::IconMetrics> > const *))",
+
+                    // Before Windows 11 build 26300.9818.
                     LR"(protected: void __cdecl CTaskBand::_UpdateItemIcon(struct ITaskGroup *,struct ITaskItem *,class std::vector<struct TaskbarIcon::Variant,class std::allocator<struct TaskbarIcon::Variant> > const *))",
 
                     // Before Windows 11 build 26100.9549.
